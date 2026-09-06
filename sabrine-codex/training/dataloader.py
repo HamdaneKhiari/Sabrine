@@ -3,20 +3,24 @@ dataloader.py
 Prépare les données tokenizées pour l'entraînement : charge le corpus,
 le tokenize avec le tokenizer entraîné, et fournit des batchs aléatoires.
 
+Lit les shards JSONL produits par data_factory/run_pipeline.py (plusieurs
+milliers d'échantillons par fichier, un objet JSON {"content": ...} par
+ligne) — pas des fichiers .py individuels : à l'échelle de la collecte
+(~100 Go), un fichier par échantillon donnerait des millions de fichiers,
+injouable à lister/parcourir.
+
 Tokenize une seule fois et met en cache sur disque (data/cache/train.bin,
 data/cache/val.bin) au format memmap — les lancements suivants chargent le
-cache directement (quasi instantané) au lieu de retokenizer tous les
-fichiers en Python à chaque fois.
+cache directement (quasi instantané) au lieu de retokenizer tout le corpus
+à chaque fois.
 
-La tokenisation se fait par paquets de fichiers (CHUNK_FILES), écrits sur
-disque au fur et à mesure, plutôt que d'accumuler tout le corpus dans une
-seule liste Python avant d'écrire. Sur un gros corpus (des centaines de
-milliers de fichiers), garder tout en RAM sous forme de liste d'entiers
-Python peut représenter plusieurs dizaines de Go rien qu'en overhead
-d'objets — au-delà de la RAM d'une instance Colab standard, ça ne plante
-pas proprement, ça se met à swapper et ressemble à un blocage. Le
-streaming par paquets borne la mémoire utilisée, peu importe la taille
-du corpus.
+La tokenisation écrit sur disque au fur et à mesure (par paquets de
+CHUNK_SAMPLES échantillons), plutôt que d'accumuler tout le corpus dans une
+seule liste Python avant d'écrire — sur un gros corpus, garder tout en RAM
+sous forme de liste d'entiers Python peut représenter plusieurs dizaines de
+Go rien qu'en overhead d'objets, au-delà de la RAM d'une instance Colab
+standard. Le streaming par paquets borne la mémoire utilisée, peu importe
+la taille du corpus.
 
 Si tu changes les données sources (nouvelle collecte, nouveau tokenizer),
 supprime le dossier data/cache/ pour forcer une retokenisation.
@@ -24,21 +28,23 @@ supprime le dossier data/cache/ pour forcer une retokenisation.
 
 import os
 import glob
+import json
 import numpy as np
 import torch
 from tokenizers import Tokenizer
 
-CHUNK_FILES = 5000  # nombre de fichiers tokenizés avant chaque écriture sur disque
+CHUNK_SAMPLES = 5000  # nombre d'échantillons tokenizés avant chaque écriture sur disque
 
 
 def collect_files(data_dir: str) -> list:
-    extensions = ["*.py", "*.js", "*.ts", "*.sh", "*.java", "*.cpp", "*.c", "*.go", "*.rs", "*.txt"]
-    files = []
-    for ext in extensions:
-        files.extend(glob.glob(os.path.join(data_dir, "**", ext), recursive=True))
+    """Liste les shards JSONL (pas les fichiers de code individuels)."""
+    files = glob.glob(os.path.join(data_dir, "**", "*.jsonl"), recursive=True)
 
     if not files:
-        raise FileNotFoundError(f"Aucun fichier trouvé dans {data_dir}/")
+        raise FileNotFoundError(
+            f"Aucun shard .jsonl trouvé dans {data_dir}/. "
+            "Lance d'abord data_factory/run_pipeline.py."
+        )
 
     return files
 
@@ -52,37 +58,51 @@ def load_tokenizer(path: str = "tokenizer/sabrina_tokenizer.json") -> Tokenizer:
     return Tokenizer.from_file(path)
 
 
-def _tokenize_files_to_disk(files: list, tokenizer: Tokenizer, separator_ids: list,
-                             out_path: str, label: str) -> int:
-    """Tokenize une liste de fichiers par paquets de CHUNK_FILES, en ajoutant chaque
-    paquet directement au fichier binaire sur disque (mode append). Retourne le
+def _iter_samples(shard_paths: list):
+    """Parcourt les échantillons de plusieurs shards JSONL, un par un."""
+    for shard_path in shard_paths:
+        with open(shard_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)["content"]
+                except (json.JSONDecodeError, KeyError):
+                    continue  # ligne corrompue isolée : on saute plutôt que de tout arrêter
+
+
+def _tokenize_shards_to_disk(shard_paths: list, tokenizer: Tokenizer, separator_ids: list,
+                              out_path: str, label: str) -> int:
+    """Tokenize les échantillons d'une liste de shards par paquets de CHUNK_SAMPLES,
+    en ajoutant chaque paquet directement au fichier binaire sur disque. Retourne le
     nombre total de tokens écrits.
     """
     total_tokens = 0
-    report_every = max(len(files) // 20, 1)
+    n_samples = 0
+    report_every = max(len(shard_paths) // 20, 1)
 
     with open(out_path, "wb") as out:
         chunk_ids = []
-        for i, f in enumerate(files):
-            try:
-                with open(f, "r", encoding="utf-8", errors="ignore") as fh:
-                    content = fh.read()
-            except OSError:
-                continue
+        for i, shard_path in enumerate(shard_paths):
+            for content in _iter_samples([shard_path]):
+                chunk_ids.extend(tokenizer.encode(content).ids)
+                chunk_ids.extend(separator_ids)
+                n_samples += 1
 
-            chunk_ids.extend(tokenizer.encode(content).ids)
-            chunk_ids.extend(separator_ids)
-
-            # Paquet plein (ou dernier fichier) : on écrit et on vide la mémoire du paquet
-            if len(chunk_ids) >= 0 and ((i + 1) % CHUNK_FILES == 0 or (i + 1) == len(files)):
-                if chunk_ids:
+                if len(chunk_ids) >= CHUNK_SAMPLES * 200:  # ~seuil de taille, pas un compte exact d'échantillons
                     arr = np.array(chunk_ids, dtype=np.uint16)
                     arr.tofile(out)
                     total_tokens += len(arr)
                     chunk_ids = []
 
-            if (i + 1) % report_every == 0 or (i + 1) == len(files):
-                print(f"[Sabrina: Codex]   [{label}] {i + 1}/{len(files)} fichiers tokenizés...")
+            if (i + 1) % report_every == 0 or (i + 1) == len(shard_paths):
+                print(f"[Sabrina: Codex]   [{label}] {i + 1}/{len(shard_paths)} shards traités ({n_samples} échantillons)...")
+
+        if chunk_ids:
+            arr = np.array(chunk_ids, dtype=np.uint16)
+            arr.tofile(out)
+            total_tokens += len(arr)
 
     return total_tokens
 
@@ -99,28 +119,26 @@ class CodeDataset:
         if os.path.exists(train_cache) and os.path.exists(val_cache):
             print(f"[Sabrina: Codex] Cache trouvé dans {cache_dir}/ — chargement direct, pas de retokenisation.")
         else:
-            files = collect_files(data_dir)
+            shards = collect_files(data_dir)
             tokenizer = load_tokenizer(tokenizer_path)
 
-            # Token de séparateur entre fichiers, encodé une seule fois
+            # Token de séparateur entre échantillons, encodé une seule fois
             separator_ids = tokenizer.encode("\n<|endofcode|>\n").ids
 
-            # Split au niveau fichier (pas au niveau token) : permet d'écrire train et val
-            # dans deux fichiers séparés au fur et à mesure, sans connaître le nombre total
-            # de tokens à l'avance. L'ordre des fichiers vient d'un dataset déjà mélangé,
-            # donc un split par index de fichier est équivalent à un split par position de
-            # token pour nos besoins (pas de dépendance à l'ordre entre fichiers).
-            split_idx = int(len(files) * (1 - val_split))
-            train_files, val_files = files[:split_idx], files[split_idx:]
+            # Split au niveau shard (pas au niveau token ni échantillon) : chaque shard
+            # va entièrement en train ou entièrement en val. Les shards viennent d'un
+            # dataset déjà mélangé en amont, donc c'est équivalent à un split aléatoire
+            # pour nos besoins.
+            split_idx = int(len(shards) * (1 - val_split))
+            train_shards, val_shards = shards[:split_idx], shards[split_idx:]
 
             print(
-                f"[Sabrina: Codex] Aucun cache trouvé — tokenization de {len(files)} fichiers "
-                f"par paquets de {CHUNK_FILES} (une seule fois ; les prochains lancements "
-                f"réutiliseront {cache_dir}/)..."
+                f"[Sabrina: Codex] Aucun cache trouvé — tokenization de {len(shards)} shards "
+                f"(une seule fois ; les prochains lancements réutiliseront {cache_dir}/)..."
             )
 
-            n_train = _tokenize_files_to_disk(train_files, tokenizer, separator_ids, train_cache, "train")
-            n_val = _tokenize_files_to_disk(val_files, tokenizer, separator_ids, val_cache, "val")
+            n_train = _tokenize_shards_to_disk(train_shards, tokenizer, separator_ids, train_cache, "train")
+            n_val = _tokenize_shards_to_disk(val_shards, tokenizer, separator_ids, val_cache, "val")
 
             print(f"[Sabrina: Codex] Corpus tokenizé : {n_train + n_val} tokens (train={n_train}, val={n_val})")
             print(f"[Sabrina: Codex] Cache écrit dans {cache_dir}/ (train.bin, val.bin).")
