@@ -17,6 +17,15 @@ from typing import Optional
 from data_factory.sample import CodeSample
 
 
+def hash_to_int(content_hash: str) -> int:
+    """Convertit un hash hex (64 caractères, SHA-256) en entier 64 bits, pour
+    un stockage en mémoire ~2x plus léger qu'un set de chaînes complètes à
+    l'échelle de plusieurs dizaines de millions d'échantillons (voir dedup.py
+    pour la mesure). Le hash complet reste inchangé sur disque, dans le manifest.
+    """
+    return int(content_hash[:16], 16)
+
+
 class Manifest:
     def __init__(self, path: str = "data/manifest.jsonl"):
         self.path = path
@@ -39,14 +48,13 @@ class Manifest:
         # Garde le cache en mémoire synchronisé, pour que already_seen()/count()
         # reflètent immédiatement ce qu'on vient d'écrire, sans relire le fichier.
         if self._seen_hashes is not None:
-            self._seen_hashes.add(sample.content_hash)
+            self._seen_hashes.add(hash_to_int(sample.content_hash))
 
     def load_seen_hashes(self) -> set:
         """
-        Charge les hash déjà présents dans le manifest, pour permettre de
-        reprendre une collecte interrompue sans dupliquer le travail déjà fait.
-        Ne charge que les hash (pas le contenu), donc reste léger même si
-        le manifest contient déjà des centaines de milliers d'entrées.
+        Charge les hash déjà présents dans le manifest (sous forme d'entiers
+        64 bits, voir hash_to_int), pour permettre de reprendre une collecte
+        interrompue sans dupliquer le travail déjà fait.
         """
         if self._seen_hashes is not None:
             return self._seen_hashes
@@ -59,13 +67,13 @@ class Manifest:
                     if not line:
                         continue
                     entry = json.loads(line)
-                    hashes.add(entry["content_hash"])
+                    hashes.add(hash_to_int(entry["content_hash"]))
 
         self._seen_hashes = hashes
         return hashes
 
     def already_seen(self, sample: CodeSample) -> bool:
-        return sample.content_hash in self.load_seen_hashes()
+        return hash_to_int(sample.content_hash) in self.load_seen_hashes()
 
     def count(self) -> int:
         return len(self.load_seen_hashes())
