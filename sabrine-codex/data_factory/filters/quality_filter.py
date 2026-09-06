@@ -4,7 +4,12 @@ Rejette les samples de mauvaise qualité pour l'entraînement :
 - trop petits (snippets inutiles) ou trop gros (fichiers générés/vendorisés)
 - lignes trop longues en moyenne (souvent du code minifié)
 - une seule ligne géante (signature classique de minification)
+- syntaxiquement invalide en Python (fichier tronqué, corrompu, ou mal
+  étiqueté par la source) — rien dans les filtres précédents ne l'aurait
+  détecté, un fichier illisible pouvait passer tel quel jusqu'ici
 """
+
+import ast
 
 from data_factory.filters.base import Filter, FilterResult
 from data_factory.sample import CodeSample
@@ -52,5 +57,10 @@ class QualityFilter(Filter):
                 passed=False,
                 reason="une seule ligne représente une part disproportionnée du fichier (probablement minifié)",
             )
+
+        try:
+            ast.parse(sample.content)
+        except (SyntaxError, ValueError) as e:
+            return FilterResult(passed=False, reason=f"Python syntaxiquement invalide ({type(e).__name__})")
 
         return FilterResult(passed=True)
