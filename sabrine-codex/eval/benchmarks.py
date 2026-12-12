@@ -29,6 +29,7 @@ import torch
 from tokenizers import Tokenizer
 
 from model.architecture import SabrinaCodex
+from reasoning import PythonCodeVerifier, ReasoningController
 
 
 # ---------------------------------------------------------------------------
@@ -175,23 +176,8 @@ def extract_function_body(prompt: str, generated_text: str) -> str:
     return "\n".join(kept)
 
 
-def run_problem(model, tokenizer, problem: dict, device: str, max_tokens: int,
-                 eos_token_id, verbose: bool) -> tuple[bool, str]:
-    prompt_ids = tokenizer.encode(problem["prompt"]).ids
-    idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-
-    output_idx = model.generate(
-        idx,
-        max_new_tokens=max_tokens,
-        temperature=1.0,
-        top_k=1,  # greedy déterministe : on veut un score reproductible, pas de créativité
-        eos_token_id=eos_token_id,
-        repetition_penalty=1.2,
-    )
-
-    generated_text = tokenizer.decode(output_idx[0, len(prompt_ids):].tolist())
-    code = extract_function_body(problem["prompt"], generated_text)
-
+def evaluate_code(code: str, problem: dict) -> tuple[bool, str]:
+    """Exécute le code isolé et vérifie tous les cas de test du problème."""
     namespace: dict = {}
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -212,9 +198,46 @@ def run_problem(model, tokenizer, problem: dict, device: str, max_tokens: int,
 
     except Exception as e:
         return False, f"erreur de syntaxe/exec: {e!r}"
-    finally:
-        if verbose:
-            print(f"\n--- {problem['name']} : code généré ---\n{code}\n")
+
+
+def run_problem(model, tokenizer, problem: dict, device: str, max_tokens: int,
+                eos_token_id, verbose: bool) -> tuple[bool, str]:
+    prompt_ids = tokenizer.encode(problem["prompt"]).ids
+    idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+
+    output_idx = model.generate(
+        idx,
+        max_new_tokens=max_tokens,
+        temperature=1.0,
+        top_k=1,  # greedy déterministe : on veut un score reproductible, pas de créativité
+        eos_token_id=eos_token_id,
+        repetition_penalty=1.2,
+    )
+
+    generated_text = tokenizer.decode(output_idx[0, len(prompt_ids):].tolist())
+    code = extract_function_body(problem["prompt"], generated_text)
+    passed, detail = evaluate_code(code, problem)
+    if verbose:
+        print(f"\n--- {problem['name']} : code généré ---\n{code}\n")
+    return passed, detail
+
+
+def run_problem_reasoning(controller: ReasoningController, problem: dict,
+                          verbose: bool) -> tuple[str, str]:
+    """Exécute un problème via ReasoningController. Retourne (status, detail)
+    où status vaut 'PASS', 'FAIL' ou 'ABSTAIN'.
+    """
+    result = controller.run(problem["prompt"])
+    meta = f"attempts={result.attempts}, backtracks={result.backtracks}, H={result.trace.mean_entropy:.2f}"
+
+    if verbose:
+        print(f"\n--- {problem['name']} ({result.status}, {meta}) ---\n{result.code}\n")
+
+    if result.status == "abstain":
+        return "ABSTAIN", f"{result.verification.stage}: {result.verification.reason} ({meta})"
+
+    passed, detail = evaluate_code(result.code, problem)
+    return ("PASS", meta) if passed else ("FAIL", f"{detail} ({meta})")
 
 
 def main():
@@ -224,6 +247,9 @@ def main():
     parser.add_argument("--max_tokens", type=int, default=64)
     parser.add_argument("--verbose", action="store_true", help="Affiche le code généré pour chaque problème")
     parser.add_argument("--log", type=str, default="eval/logs/bench_log.csv")
+    parser.add_argument("--reasoning", action="store_true", help="Active la boucle hybride (incertitude + vérification + doute actif)")
+    parser.add_argument("--max_attempts", type=int, default=3, help="Budget max de tentatives en mode --reasoning")
+    parser.add_argument("--entropy_threshold", type=float, default=3.5, help="Seuil d'entropie moyenne pour déclencher le doute actif")
     args = parser.parse_args()
 
     device = "cpu"  # l'inférence sur un modèle de cette taille est instantanée en CPU, pas besoin de GPU
@@ -232,20 +258,42 @@ def main():
     tokenizer = Tokenizer.from_file(args.tokenizer)
     eos_token_id = tokenizer.token_to_id("<|endofcode|>")
 
+    mode_label = "hybride (--reasoning)" if args.reasoning else "brut"
     print(f"[Bench] Checkpoint : {args.checkpoint} (itération {ckpt_iter})")
-    print(f"[Bench] {len(PROBLEMS)} problèmes\n")
+    print(f"[Bench] Mode : {mode_label} | {len(PROBLEMS)} problèmes\n")
+
+    controller = None
+    if args.reasoning:
+        controller = ReasoningController(
+            model=model,
+            tokenizer=tokenizer,
+            verifier=PythonCodeVerifier(check_exec=True),
+            max_attempts=args.max_attempts,
+            entropy_threshold=args.entropy_threshold,
+            max_new_tokens=args.max_tokens,
+            eos_token_id=eos_token_id,
+            device=device,
+            extract_fn=extract_function_body,
+        )
 
     results = []
     for problem in PROBLEMS:
-        passed, detail = run_problem(
-            model, tokenizer, problem, device, args.max_tokens, eos_token_id, args.verbose
-        )
-        results.append((problem["name"], passed, detail))
-        status = "PASS" if passed else "FAIL"
-        print(f"  {problem['name']:<18} {status:<5} {'' if passed else detail}")
+        if controller is not None:
+            status, detail = run_problem_reasoning(controller, problem, args.verbose)
+        else:
+            passed, detail = run_problem(
+                model, tokenizer, problem, device, args.max_tokens, eos_token_id, args.verbose
+            )
+            status = "PASS" if passed else "FAIL"
+        results.append((problem["name"], status, detail))
+        print(f"  {problem['name']:<18} {status:<8} {'' if status == 'PASS' and not args.reasoning else detail}")
 
-    n_passed = sum(1 for _, passed, _ in results if passed)
-    print(f"\n[Bench] Score : {n_passed}/{len(PROBLEMS)}")
+    n_passed = sum(1 for _, status, _ in results if status == "PASS")
+    n_abstained = sum(1 for _, status, _ in results if status == "ABSTAIN")
+    if args.reasoning:
+        print(f"\n[Bench] Score : {n_passed}/{len(PROBLEMS)} (abstentions : {n_abstained})")
+    else:
+        print(f"\n[Bench] Score : {n_passed}/{len(PROBLEMS)}")
 
     os.makedirs(os.path.dirname(args.log), exist_ok=True)
     write_header = not os.path.exists(args.log)

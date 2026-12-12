@@ -1,0 +1,5 @@
+timestamp,checkpoint,iter,score,total
+2026-12-10T22:12:46.625729+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
+2026-12-10T22:13:26.825327+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
+2026-12-12T11:27:58.654752+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
+2026-12-12T11:28:47.065300+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
