@@ -119,6 +119,9 @@ def main():
     if args.init_from:
         ckpt_meta = torch.load(args.init_from, map_location="cpu", weights_only=False)
         config = copy.deepcopy(ckpt_meta["config"])
+    elif args.resume:
+        ckpt_meta = torch.load(args.resume, map_location="cpu", weights_only=False)
+        config = copy.deepcopy(ckpt_meta["config"])
 
     if args.lr is not None:
         config.learning_rate = args.lr
