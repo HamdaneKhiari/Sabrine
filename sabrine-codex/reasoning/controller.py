@@ -53,7 +53,7 @@ class ReasoningController:
         self.extract_fn = extract_fn
 
     def _decode_and_extract(self, prompt: str, trace: GenerationTrace) -> str:
-        generated_text = self.tokenizer.decode(trace.generated_ids)
+        generated_text = self.tokenizer.decode(trace.generated_ids, skip_special_tokens=False)
         if self.extract_fn is not None:
             return self.extract_fn(prompt, generated_text)
         return prompt + generated_text

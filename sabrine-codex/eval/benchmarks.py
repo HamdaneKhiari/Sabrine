@@ -153,16 +153,23 @@ def extract_function_body(prompt: str, generated_text: str) -> str:
     """
     Isole une seule définition de fonction depuis le texte généré.
 
-    Le modèle continue après le prompt (qui contient déjà "def nom(...):\\n    "),
-    donc on reconstruit le code complet, puis on coupe au premier signe de
-    "nouvelle unité de code" pour ne garder QUE la fonction visée :
-      - le marqueur <|endofcode|> (déjà géré par eos_token_id côté generate(),
-        mais on le retire ici s'il traîne dans le texte décodé)
-      - une nouvelle ligne "def " ou "class " non indentée (le modèle a enchaîné
-        sur autre chose)
+    Supporte deux formats :
+      - Format <thought>... </thought><code>...</code> : extrait le corps
+        entre <code> et </code> (ou <|endofcode|>) et le recolle après la
+        signature du prompt.
+      - Format brut : reconstruit prompt + generated_text, coupe à <|endofcode|>
+        puis à la première ligne non indentée.
     """
-    full_code = prompt + generated_text
-    full_code = full_code.split("<|endofcode|>")[0]
+    if "<code>" in generated_text:
+        after_code = generated_text.split("<code>", 1)[1]
+        body_raw = after_code.split("</code>")[0].split("<|endofcode|>")[0]
+        signature = prompt.rstrip(" ")
+        if not signature.endswith("\n"):
+            signature += "\n"
+        full_code = signature + body_raw.lstrip("\r\n")
+    else:
+        full_code = prompt + generated_text
+        full_code = full_code.split("<|endofcode|>")[0]
 
     lines = full_code.split("\n")
     kept = [lines[0]] if lines else []
@@ -201,8 +208,9 @@ def evaluate_code(code: str, problem: dict) -> tuple[bool, str]:
 
 
 def run_problem(model, tokenizer, problem: dict, device: str, max_tokens: int,
-                eos_token_id, verbose: bool) -> tuple[bool, str]:
-    prompt_ids = tokenizer.encode(problem["prompt"]).ids
+                eos_token_id, verbose: bool, thought_format: bool = False) -> tuple[bool, str]:
+    prompt_text = problem["prompt"].rstrip(" ") if thought_format else problem["prompt"]
+    prompt_ids = tokenizer.encode(prompt_text).ids
     idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
 
     output_idx = model.generate(
@@ -214,20 +222,21 @@ def run_problem(model, tokenizer, problem: dict, device: str, max_tokens: int,
         repetition_penalty=1.2,
     )
 
-    generated_text = tokenizer.decode(output_idx[0, len(prompt_ids):].tolist())
-    code = extract_function_body(problem["prompt"], generated_text)
+    generated_text = tokenizer.decode(output_idx[0, len(prompt_ids):].tolist(), skip_special_tokens=False)
+    code = extract_function_body(prompt_text, generated_text)
     passed, detail = evaluate_code(code, problem)
     if verbose:
-        print(f"\n--- {problem['name']} : code généré ---\n{code}\n")
+        print(f"\n--- {problem['name']} : code généré ---\n{generated_text}\n[extrait]\n{code}\n")
     return passed, detail
 
 
 def run_problem_reasoning(controller: ReasoningController, problem: dict,
-                          verbose: bool) -> tuple[str, str]:
+                          verbose: bool, thought_format: bool = False) -> tuple[str, str]:
     """Exécute un problème via ReasoningController. Retourne (status, detail)
     où status vaut 'PASS', 'FAIL' ou 'ABSTAIN'.
     """
-    result = controller.run(problem["prompt"])
+    prompt_text = problem["prompt"].rstrip(" ") if thought_format else problem["prompt"]
+    result = controller.run(prompt_text)
     meta = f"attempts={result.attempts}, backtracks={result.backtracks}, H={result.trace.mean_entropy:.2f}"
 
     if verbose:
@@ -250,6 +259,7 @@ def main():
     parser.add_argument("--reasoning", action="store_true", help="Active la boucle hybride (incertitude + vérification + doute actif)")
     parser.add_argument("--max_attempts", type=int, default=3, help="Budget max de tentatives en mode --reasoning")
     parser.add_argument("--entropy_threshold", type=float, default=3.5, help="Seuil d'entropie moyenne pour déclencher le doute actif")
+    parser.add_argument("--thought_format", action="store_true", help="Aligne le prompt sur le format <thought> + <code> (sans indentation pendante)")
     args = parser.parse_args()
 
     device = "cpu"  # l'inférence sur un modèle de cette taille est instantanée en CPU, pas besoin de GPU
@@ -279,10 +289,10 @@ def main():
     results = []
     for problem in PROBLEMS:
         if controller is not None:
-            status, detail = run_problem_reasoning(controller, problem, args.verbose)
+            status, detail = run_problem_reasoning(controller, problem, args.verbose, args.thought_format)
         else:
             passed, detail = run_problem(
-                model, tokenizer, problem, device, args.max_tokens, eos_token_id, args.verbose
+                model, tokenizer, problem, device, args.max_tokens, eos_token_id, args.verbose, args.thought_format
             )
             status = "PASS" if passed else "FAIL"
         results.append((problem["name"], status, detail))

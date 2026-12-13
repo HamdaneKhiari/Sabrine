@@ -3,3 +3,8 @@ timestamp,checkpoint,iter,score,total
 2026-12-10T22:13:26.825327+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
 2026-12-12T11:27:58.654752+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
 2026-12-12T11:28:47.065300+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
+2026-12-13T13:49:28.040062+00:00,model/checkpoints/sabrina_codex_final.pt,2000,0,15
+2026-12-13T15:51:04.566042+00:00,model/checkpoints/sabrina_codex_thought_final.pt,250,0,15
+2026-12-13T15:51:38.124607+00:00,model/checkpoints/sabrina_codex_thought_final.pt,250,0,15
+2026-12-13T15:52:34.705875+00:00,model/checkpoints/sabrina_codex_thought_final.pt,250,0,15
+2026-12-13T15:53:11.433253+00:00,model/checkpoints/sabrina_codex_thought_final.pt,250,0,15

@@ -12,14 +12,50 @@ Prérequis :
 """
 
 import os
+import copy
 import time
 import argparse
 import torch
 from torch.amp import autocast, GradScaler
+from tokenizers import Tokenizer
 
-from model.config import config
+from model.config import config as default_config
 from model.architecture import SabrinaCodex
 from training.dataloader import CodeDataset
+
+THOUGHT_TOKENS = ["<thought>", "</thought>", "<code>", "</code>"]
+
+
+def prepare_thought_tokenizer(base_path: str, out_path: str) -> int:
+    """Crée une copie du tokenizer avec les 4 balises <thought>/<code> ajoutées."""
+    tok = Tokenizer.from_file(base_path)
+    tok.add_special_tokens(THOUGHT_TOKENS)
+    tok.save(out_path)
+    return tok.get_vocab_size()
+
+
+def load_pretrained_with_resize(model: SabrinaCodex, ckpt_path: str, device: str) -> None:
+    """Charge les poids d'un checkpoint et redimensionne token_emb/head si vocab_size a augmenté,
+    en initialisant les nouveaux embeddings à la moyenne des existants + faible bruit.
+    """
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    state = ckpt["model_state"]
+    old_emb = state["token_emb.weight"]
+    new_vocab = model.token_emb.weight.shape[0]
+    old_vocab = old_emb.shape[0]
+
+    if new_vocab != old_vocab:
+        assert new_vocab > old_vocab, f"Réduction de vocabulaire non supportée ({old_vocab} -> {new_vocab})"
+        n_added = new_vocab - old_vocab
+        mean_vec = old_emb.mean(dim=0, keepdim=True)
+        noise = torch.randn((n_added, old_emb.shape[1]), dtype=old_emb.dtype, device=old_emb.device) * 0.01
+        resized = torch.cat([old_emb, mean_vec.repeat(n_added, 1) + noise], dim=0)
+        state["token_emb.weight"] = resized
+        if "head.weight" in state:
+            state["head.weight"] = resized
+        print(f"[Sabrina: Codex] Embeddings redimensionnés : {old_vocab} -> {new_vocab} (+{n_added} tokens)")
+
+    model.load_state_dict(state)
 
 
 def estimate_loss(model, dataset, eval_iters, batch_size, device):
@@ -68,7 +104,35 @@ def main():
         "--target_iters", type=int, default=None,
         help="Itération totale à atteindre (utile surtout avec --resume). Sans --resume, config.max_iters est utilisé."
     )
+    parser.add_argument("--init_from", type=str, default=None, help="Checkpoint pré-entraîné pour fine-tuning (nouveau run).")
+    parser.add_argument("--data_dir", type=str, default="data/processed", help="Dossier des shards .jsonl.")
+    parser.add_argument("--cache_dir", type=str, default="data/cache", help="Dossier du cache memmap.")
+    parser.add_argument("--tokenizer_path", type=str, default="tokenizer/sabrina_tokenizer.json", help="Chemin du tokenizer.")
+    parser.add_argument("--add_thought_tokens", action="store_true", help="Ajoute <thought>, </thought>, <code>, </code> dans un tokenizer dédié.")
+    parser.add_argument("--out_prefix", type=str, default="sabrina_codex", help="Préfixe des checkpoints et logs.")
+    parser.add_argument("--lr", type=float, default=None, help="Override learning_rate.")
+    parser.add_argument("--warmup_iters", type=int, default=None, help="Override warmup_iters.")
+    parser.add_argument("--eval_interval", type=int, default=None, help="Override eval_interval.")
     args = parser.parse_args()
+
+    config = copy.deepcopy(default_config)
+    if args.init_from:
+        ckpt_meta = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        config = copy.deepcopy(ckpt_meta["config"])
+
+    if args.lr is not None:
+        config.learning_rate = args.lr
+        config.min_lr = args.lr / 10.0
+    if args.warmup_iters is not None:
+        config.warmup_iters = args.warmup_iters
+    if args.eval_interval is not None:
+        config.eval_interval = args.eval_interval
+
+    tokenizer_path = args.tokenizer_path
+    if args.add_thought_tokens:
+        tokenizer_path = "tokenizer/sabrina_tokenizer_thought.json"
+        config.vocab_size = prepare_thought_tokenizer(args.tokenizer_path, tokenizer_path)
+        print(f"[Sabrina: Codex] Tokenizer étendu sauvegardé dans {tokenizer_path} (vocab={config.vocab_size})")
 
     torch.manual_seed(config.seed)
 
@@ -79,13 +143,17 @@ def main():
 
     print("[Sabrina: Codex] Chargement des données...")
     dataset = CodeDataset(
-        data_dir="data/processed",
-        tokenizer_path="tokenizer/sabrina_tokenizer.json",
+        data_dir=args.data_dir,
+        tokenizer_path=tokenizer_path,
         block_size=config.block_size,
+        cache_dir=args.cache_dir,
     )
 
     print("[Sabrina: Codex] Initialisation du modèle...")
     model = SabrinaCodex(config).to(config.device)
+    if args.init_from:
+        print(f"[Sabrina: Codex] Fine-tuning depuis : {args.init_from}")
+        load_pretrained_with_resize(model, args.init_from, config.device)
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -129,7 +197,7 @@ def main():
 
     os.makedirs("model/checkpoints", exist_ok=True)
     os.makedirs("training/logs", exist_ok=True)
-    log_path = "training/logs/train_log.csv"
+    log_path = f"training/logs/{args.out_prefix}_log.csv" if args.out_prefix != "sabrina_codex" else "training/logs/train_log.csv"
 
     # En reprise, on continue le même fichier de log plutôt que de l'écraser
     if not args.resume or not os.path.exists(log_path):
@@ -166,10 +234,10 @@ def main():
                 "config": config,
                 "iter": it,
             }
-            torch.save(checkpoint, "model/checkpoints/sabrina_codex_latest.pt")
+            torch.save(checkpoint, f"model/checkpoints/{args.out_prefix}_latest.pt")
             if losses["val"] < best_val_loss:
                 best_val_loss = losses["val"]
-                torch.save(checkpoint, "model/checkpoints/sabrina_codex_best.pt")
+                torch.save(checkpoint, f"model/checkpoints/{args.out_prefix}_best.pt")
 
         # Accumulation de gradient : plusieurs micro-batchs enchaînés avant un seul
         # optimizer.step(), pour obtenir le même batch effectif (batch_size × grad_accum_steps)
@@ -203,7 +271,7 @@ def main():
             "config": config,
             "iter": max_iters,
         },
-        "model/checkpoints/sabrina_codex_final.pt",
+        f"model/checkpoints/{args.out_prefix}_final.pt",
     )
     print("[Sabrina: Codex] Entraînement terminé. Checkpoint final sauvegardé.")
 
