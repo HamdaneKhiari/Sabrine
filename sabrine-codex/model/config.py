@@ -13,22 +13,22 @@ from dataclasses import dataclass
 @dataclass
 class SabrinaConfig:
     # --- Vocabulaire ---
-    vocab_size: int = 32000       # aligné avec tokenizer/sabrina_tokenizer.json
+    vocab_size: int = 16000       # aligné avec tokenizer/sabrina_tokenizer.json (Phase 1)
 
-    # --- Architecture (Option B : ~8.8M params, équilibré pour test local CPU) ---
-    n_layer: int = 6
-    n_head: int = 6
-    n_embd: int = 192
+    # --- Architecture (Phase 1 : ~24M params, majorité dans les couches Transformer) ---
+    n_layer: int = 10
+    n_head: int = 8
+    n_embd: int = 384
     block_size: int = 256         # taille max du contexte (en tokens)
     dropout: float = 0.1
 
-    # --- Entraînement (réglé pour test local CPU rapide) ---
-    batch_size: int = 8
-    grad_accum_steps: int = 2
-    learning_rate: float = 5e-4       # taux d'apprentissage maximal, atteint après le warmup
-    warmup_iters: int = 150           # warmup linéaire court pour entrer vite dans la phase utile
-    min_lr: float = 5e-5              # taux d'apprentissage plancher en fin de decay (learning_rate / 10)
-    max_iters: int = 2000
+    # --- Entraînement (calibré pour GPU Colab T4) ---
+    batch_size: int = 16
+    grad_accum_steps: int = 4
+    learning_rate: float = 4e-4       # taux d'apprentissage maximal, atteint après le warmup
+    warmup_iters: int = 200           # warmup linéaire
+    min_lr: float = 4e-5              # taux d'apprentissage plancher en fin de decay (learning_rate / 10)
+    max_iters: int = 4000
     eval_interval: int = 200
     eval_iters: int = 50
     weight_decay: float = 0.01
