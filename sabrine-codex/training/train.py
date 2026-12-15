@@ -147,6 +147,13 @@ def main():
         config.vocab_size = prepare_thought_tokenizer(args.tokenizer_path, tokenizer_path)
         print(f"[Sabrina: Codex] Tokenizer étendu sauvegardé dans {tokenizer_path} (vocab={config.vocab_size})")
 
+    tok_vocab = Tokenizer.from_file(tokenizer_path).get_vocab_size()
+    if tok_vocab > config.vocab_size:
+        raise SystemExit(
+            f"[Sabrina: Codex] Tokenizer incompatible : {tokenizer_path} a {tok_vocab} tokens, "
+            f"le modèle en attend {config.vocab_size}. Vérifie que tokenizer/ est la version 16k de la Phase 1."
+        )
+
     torch.manual_seed(config.seed)
 
     # Bascule automatiquement sur GPU si disponible (Colab, machine avec CUDA...),

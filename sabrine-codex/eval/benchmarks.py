@@ -410,6 +410,12 @@ def main():
     model, config, ckpt_iter = load_model(args.checkpoint, device)
     tokenizer = Tokenizer.from_file(args.tokenizer)
     eos_token_id = tokenizer.token_to_id("<|endofcode|>")
+    if tokenizer.get_vocab_size() > config.vocab_size:
+        raise SystemExit(
+            f"[Bench] Tokenizer incompatible : {args.tokenizer} a {tokenizer.get_vocab_size()} tokens, "
+            f"le modèle n'en a que {config.vocab_size}. Utilise le tokenizer qui correspond au checkpoint "
+            f"(ids hors limites = crash CUDA ou texte incohérent)."
+        )
 
     mode_label = "hybride (--reasoning)" if args.reasoning else "brut"
     print(f"[Bench] Checkpoint : {args.checkpoint} (itération {ckpt_iter})")
