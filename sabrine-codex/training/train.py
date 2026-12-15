@@ -113,6 +113,12 @@ def main():
     parser.add_argument("--lr", type=float, default=None, help="Override learning_rate.")
     parser.add_argument("--warmup_iters", type=int, default=None, help="Override warmup_iters.")
     parser.add_argument("--eval_interval", type=int, default=None, help="Override eval_interval.")
+    parser.add_argument("--dropout", type=float, default=None, help="Override dropout (ex: 0.2 pour un fine-tuning sur peu de données).")
+    parser.add_argument("--weight_decay", type=float, default=None, help="Override weight_decay.")
+    parser.add_argument(
+        "--structured_batches", action="store_true",
+        help="Fine-tuning <thought>/<code> : batchs alignés sur le début des échantillons et loss ignorée sur la signature."
+    )
     args = parser.parse_args()
 
     config = copy.deepcopy(default_config)
@@ -128,6 +134,10 @@ def main():
         config.min_lr = args.lr / 10.0
     if args.warmup_iters is not None:
         config.warmup_iters = args.warmup_iters
+    if args.dropout is not None:
+        config.dropout = args.dropout
+    if args.weight_decay is not None:
+        config.weight_decay = args.weight_decay
     if args.eval_interval is not None:
         config.eval_interval = args.eval_interval
 
@@ -150,6 +160,7 @@ def main():
         tokenizer_path=tokenizer_path,
         block_size=config.block_size,
         cache_dir=args.cache_dir,
+        structured=args.structured_batches,
     )
 
     print("[Sabrina: Codex] Initialisation du modèle...")

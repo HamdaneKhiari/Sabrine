@@ -1,29 +1,24 @@
 """
-dataloader.py
+dataloader.py  (v2)
 Prépare les données tokenizées pour l'entraînement : charge le corpus,
 le tokenize avec le tokenizer entraîné, et fournit des batchs aléatoires.
 
-Lit les shards JSONL produits par data_factory/run_pipeline.py (plusieurs
-milliers d'échantillons par fichier, un objet JSON {"content": ...} par
-ligne) — pas des fichiers .py individuels : à l'échelle de la collecte
-(~100 Go), un fichier par échantillon donnerait des millions de fichiers,
-injouable à lister/parcourir.
+Changements v2 :
+  - Les shards sont TRIÉS (glob renvoie un ordre arbitraire : le split
+    train/val dépendait de la machine).
+  - Si <data_dir>/split_manifest.json existe (produit par extract_functions.py),
+    il décide quels shards sont train / val. Sinon : split par index (ancien
+    comportement), avec au moins 1 shard de val.
+  - Mode `structured=True` (fine-tuning <thought>/<code>) :
+      * les batchs COMMENCENT au début d'un échantillon (la signature est
+        toujours dans le contexte du corps qu'on prédit) ;
+      * la loss ignore les tokens de la signature (cible = -100) : on apprend
+        thought + code, pas les noms de fonctions. La val_loss affichée est
+        donc une loss "thought + code" uniquement.
+    Le cache contient alors en plus train_mask.bin / train_starts.npy (idem val).
 
-Tokenize une seule fois et met en cache sur disque (data/cache/train.bin,
-data/cache/val.bin) au format memmap — les lancements suivants chargent le
-cache directement (quasi instantané) au lieu de retokenizer tout le corpus
-à chaque fois.
-
-La tokenisation écrit sur disque au fur et à mesure (par paquets de
-CHUNK_SAMPLES échantillons), plutôt que d'accumuler tout le corpus dans une
-seule liste Python avant d'écrire — sur un gros corpus, garder tout en RAM
-sous forme de liste d'entiers Python peut représenter plusieurs dizaines de
-Go rien qu'en overhead d'objets, au-delà de la RAM d'une instance Colab
-standard. Le streaming par paquets borne la mémoire utilisée, peu importe
-la taille du corpus.
-
-Si tu changes les données sources (nouvelle collecte, nouveau tokenizer),
-supprime le dossier data/cache/ pour forcer une retokenisation.
+Si tu changes les données sources, le tokenizer ou le mode, supprime le dossier
+de cache pour forcer une retokenisation.
 """
 
 import os
@@ -34,11 +29,13 @@ import torch
 from tokenizers import Tokenizer
 
 CHUNK_SAMPLES = 5000  # nombre d'échantillons tokenizés avant chaque écriture sur disque
+IGNORE_INDEX = -100   # valeur ignorée par F.cross_entropy par défaut
+THOUGHT_TOKEN = "<thought>"
 
 
 def collect_files(data_dir: str) -> list:
-    """Liste les shards JSONL (pas les fichiers de code individuels)."""
-    files = glob.glob(os.path.join(data_dir, "**", "*.jsonl"), recursive=True)
+    """Liste les shards JSONL, triés (ordre reproductible)."""
+    files = sorted(glob.glob(os.path.join(data_dir, "**", "*.jsonl"), recursive=True))
 
     if not files:
         raise FileNotFoundError(
@@ -47,6 +44,25 @@ def collect_files(data_dir: str) -> list:
         )
 
     return files
+
+
+def split_shards(shards: list, data_dir: str, val_split: float):
+    """Retourne (train_shards, val_shards). Respecte split_manifest.json s'il existe."""
+    manifest_path = os.path.join(data_dir, "split_manifest.json")
+    if os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        by_name = {os.path.basename(p): p for p in shards}
+        missing = [n for n in manifest["train_shards"] + manifest["val_shards"] if n not in by_name]
+        if missing:
+            raise FileNotFoundError(f"Shards cités dans split_manifest.json mais absents : {missing}")
+        train = [by_name[n] for n in manifest["train_shards"]]
+        val = [by_name[n] for n in manifest["val_shards"]]
+        print(f"[Sabrina: Codex] split_manifest.json trouvé : {len(train)} shards train / {len(val)} shards val.")
+        return train, val
+
+    split_idx = min(int(len(shards) * (1 - val_split)), len(shards) - 1)
+    return shards[:split_idx], shards[split_idx:]
 
 
 def load_tokenizer(path: str = "tokenizer/sabrina_tokenizer.json") -> Tokenizer:
@@ -72,37 +88,75 @@ def _iter_samples(shard_paths: list):
                     continue  # ligne corrompue isolée : on saute plutôt que de tout arrêter
 
 
+def _aux_paths(out_path: str):
+    base = out_path[: -len(".bin")]
+    return base + "_mask.bin", base + "_starts.npy"
+
+
 def _tokenize_shards_to_disk(shard_paths: list, tokenizer: Tokenizer, separator_ids: list,
-                              out_path: str, label: str) -> int:
-    """Tokenize les échantillons d'une liste de shards par paquets de CHUNK_SAMPLES,
-    en ajoutant chaque paquet directement au fichier binaire sur disque. Retourne le
-    nombre total de tokens écrits.
+                              out_path: str, label: str, structured: bool = False) -> int:
+    """Tokenize par paquets et écrit directement sur disque. Retourne le nombre de tokens.
+
+    En mode structured, écrit aussi :
+      - <out>_mask.bin   (uint8, 1 octet par token : 0 = signature, 1 = thought/code/séparateur)
+      - <out>_starts.npy (offset du premier token de chaque échantillon)
     """
+    thought_id = tokenizer.token_to_id(THOUGHT_TOKEN) if structured else None
+    if structured and thought_id is None:
+        raise ValueError(
+            f"Mode structured : le token {THOUGHT_TOKEN} est absent du tokenizer. "
+            "Utilise le tokenizer étendu (--add_thought_tokens)."
+        )
+    mask_path, starts_path = _aux_paths(out_path)
+
     total_tokens = 0
     n_samples = 0
+    starts = []
     report_every = max(len(shard_paths) // 20, 1)
 
-    with open(out_path, "wb") as out:
-        chunk_ids = []
-        for i, shard_path in enumerate(shard_paths):
-            for content in _iter_samples([shard_path]):
-                chunk_ids.extend(tokenizer.encode(content).ids)
-                chunk_ids.extend(separator_ids)
-                n_samples += 1
+    out_mask = open(mask_path, "wb") if structured else None
+    try:
+        with open(out_path, "wb") as out:
+            chunk_ids = []
+            chunk_mask = []
 
-                if len(chunk_ids) >= CHUNK_SAMPLES * 200:  # ~seuil de taille, pas un compte exact d'échantillons
-                    arr = np.array(chunk_ids, dtype=np.uint16)
-                    arr.tofile(out)
-                    total_tokens += len(arr)
-                    chunk_ids = []
+            def flush():
+                nonlocal chunk_ids, chunk_mask, total_tokens
+                if not chunk_ids:
+                    return
+                arr = np.array(chunk_ids, dtype=np.uint16)
+                arr.tofile(out)
+                if structured:
+                    np.array(chunk_mask, dtype=np.uint8).tofile(out_mask)
+                total_tokens += len(arr)
+                chunk_ids = []
+                chunk_mask = []
 
-            if (i + 1) % report_every == 0 or (i + 1) == len(shard_paths):
-                print(f"[Sabrina: Codex]   [{label}] {i + 1}/{len(shard_paths)} shards traités ({n_samples} échantillons)...")
+            for i, shard_path in enumerate(shard_paths):
+                for content in _iter_samples([shard_path]):
+                    ids = tokenizer.encode(content).ids
+                    if structured:
+                        starts.append(total_tokens + len(chunk_ids))
+                        k = ids.index(thought_id) if thought_id in ids else 0
+                        n_total = len(ids) + len(separator_ids)
+                        chunk_mask.extend([0] * k + [1] * (n_total - k))
+                    chunk_ids.extend(ids)
+                    chunk_ids.extend(separator_ids)
+                    n_samples += 1
 
-        if chunk_ids:
-            arr = np.array(chunk_ids, dtype=np.uint16)
-            arr.tofile(out)
-            total_tokens += len(arr)
+                    if len(chunk_ids) >= CHUNK_SAMPLES * 200:  # ~seuil de taille, pas un compte exact d'échantillons
+                        flush()
+
+                if (i + 1) % report_every == 0 or (i + 1) == len(shard_paths):
+                    print(f"[Sabrina: Codex]   [{label}] {i + 1}/{len(shard_paths)} shards traités ({n_samples} échantillons)...")
+
+            flush()
+    finally:
+        if out_mask is not None:
+            out_mask.close()
+
+    if structured:
+        np.save(starts_path, np.array(starts, dtype=np.int64))
 
     return total_tokens
 
@@ -111,13 +165,22 @@ class CodeDataset:
     """Prépare un cache de tokens sur disque (memmap), et sait en tirer des batchs aléatoires."""
 
     def __init__(self, data_dir: str, tokenizer_path: str, block_size: int,
-                 val_split: float = 0.1, cache_dir: str = "data/cache"):
+                 val_split: float = 0.1, cache_dir: str = "data/cache",
+                 structured: bool = False):
         os.makedirs(cache_dir, exist_ok=True)
         train_cache = os.path.join(cache_dir, "train.bin")
         val_cache = os.path.join(cache_dir, "val.bin")
+        self.structured = structured
 
         if os.path.exists(train_cache) and os.path.exists(val_cache):
             print(f"[Sabrina: Codex] Cache trouvé dans {cache_dir}/ — chargement direct, pas de retokenisation.")
+            if structured:
+                for p in (*_aux_paths(train_cache), *_aux_paths(val_cache)):
+                    if not os.path.exists(p):
+                        raise FileNotFoundError(
+                            f"Mode structured demandé mais {p} manque : ce cache a été créé sans masque. "
+                            f"Supprime {cache_dir}/ pour le régénérer."
+                        )
         else:
             shards = collect_files(data_dir)
             tokenizer = load_tokenizer(tokenizer_path)
@@ -125,31 +188,25 @@ class CodeDataset:
             # Token de séparateur entre échantillons, encodé une seule fois
             separator_ids = tokenizer.encode("\n<|endofcode|>\n").ids
 
-            # Split au niveau shard (pas au niveau token ni échantillon) : chaque shard
-            # va entièrement en train ou entièrement en val. Les shards viennent d'un
-            # dataset déjà mélangé en amont, donc c'est équivalent à un split aléatoire
-            # pour nos besoins.
-            split_idx = int(len(shards) * (1 - val_split))
-            train_shards, val_shards = shards[:split_idx], shards[split_idx:]
+            # Split au niveau shard : chaque shard va entièrement en train ou en val.
+            train_shards, val_shards = split_shards(shards, data_dir, val_split)
 
             print(
                 f"[Sabrina: Codex] Aucun cache trouvé — tokenization de {len(shards)} shards "
                 f"(une seule fois ; les prochains lancements réutiliseront {cache_dir}/)..."
             )
 
-            n_train = _tokenize_shards_to_disk(train_shards, tokenizer, separator_ids, train_cache, "train")
-            n_val = _tokenize_shards_to_disk(val_shards, tokenizer, separator_ids, val_cache, "val")
+            n_train = _tokenize_shards_to_disk(train_shards, tokenizer, separator_ids, train_cache, "train", structured)
+            n_val = _tokenize_shards_to_disk(val_shards, tokenizer, separator_ids, val_cache, "val", structured)
 
             print(f"[Sabrina: Codex] Corpus tokenizé : {n_train + n_val} tokens (train={n_train}, val={n_val})")
             print(f"[Sabrina: Codex] Cache écrit dans {cache_dir}/ (train.bin, val.bin).")
 
-        # memmap dans les deux cas (cache déjà présent ou tout juste écrit) : l'OS ne
-        # charge en RAM que les portions réellement lues par get_batch, pas tout le corpus.
         self.train_data = np.memmap(train_cache, dtype=np.uint16, mode="r")
         self.val_data = np.memmap(val_cache, dtype=np.uint16, mode="r")
         self.block_size = block_size
 
-        min_required = block_size + 2  # marge de sécurité pour l'échantillonnage aléatoire
+        min_required = block_size + 2
         if len(self.train_data) <= min_required:
             raise ValueError(
                 f"Corpus d'entraînement trop petit ({len(self.train_data)} tokens) "
@@ -163,13 +220,35 @@ class CodeDataset:
                 f"réduis block_size, ou réduis val_split."
             )
 
+        if structured:
+            self.train_mask = np.memmap(_aux_paths(train_cache)[0], dtype=np.uint8, mode="r")
+            self.val_mask = np.memmap(_aux_paths(val_cache)[0], dtype=np.uint8, mode="r")
+            self.train_starts = self._valid_starts(np.load(_aux_paths(train_cache)[1]), len(self.train_data))
+            self.val_starts = self._valid_starts(np.load(_aux_paths(val_cache)[1]), len(self.val_data))
+            print(f"[Sabrina: Codex] Mode structured : {len(self.train_starts)} débuts d'échantillon train, "
+                  f"{len(self.val_starts)} val ; loss sur thought+code uniquement.")
+
+    def _valid_starts(self, starts: np.ndarray, n_tokens: int) -> np.ndarray:
+        valid = starts[starts <= n_tokens - self.block_size - 1]
+        if len(valid) == 0:
+            raise ValueError("Aucun début d'échantillon exploitable pour ce block_size.")
+        return valid
+
     def get_batch(self, split: str, batch_size: int, device: str = "cpu"):
         data = self.train_data if split == "train" else self.val_data
-        ix = torch.randint(len(data) - self.block_size - 1, (batch_size,))
 
-        # .astype(np.int64) sur chaque petite tranche seulement (pas tout le corpus) —
-        # torch veut du int64 pour les indices d'embedding, uint16 ne suffit pas côté torch.
-        x = torch.stack([torch.from_numpy(data[i:i + self.block_size].astype(np.int64)) for i in ix])
-        y = torch.stack([torch.from_numpy(data[i + 1:i + self.block_size + 1].astype(np.int64)) for i in ix])
+        if self.structured:
+            starts = self.train_starts if split == "train" else self.val_starts
+            mask = self.train_mask if split == "train" else self.val_mask
+            ix = starts[torch.randint(len(starts), (batch_size,)).numpy()]
+        else:
+            ix = torch.randint(len(data) - self.block_size - 1, (batch_size,))
+
+        x = torch.stack([torch.from_numpy(data[int(i):int(i) + self.block_size].astype(np.int64)) for i in ix])
+        y = torch.stack([torch.from_numpy(data[int(i) + 1:int(i) + self.block_size + 1].astype(np.int64)) for i in ix])
+
+        if self.structured:
+            m = torch.stack([torch.from_numpy(mask[int(i) + 1:int(i) + self.block_size + 1].astype(np.int64)) for i in ix])
+            y = y.masked_fill(m == 0, IGNORE_INDEX)
 
         return x.to(device), y.to(device)

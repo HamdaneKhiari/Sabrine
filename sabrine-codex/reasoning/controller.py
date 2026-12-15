@@ -35,7 +35,7 @@ class ReasoningController:
         entropy_threshold: float = 3.5,
         abstain_entropy_threshold: Optional[float] = None,
         max_new_tokens: int = 64,
-        repetition_penalty: float = 1.2,
+        repetition_penalty: float = 1.0,
         eos_token_id: Optional[int] = None,
         device: str = "cpu",
         extract_fn: Optional[Callable[[str, str], str]] = None,
