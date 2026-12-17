@@ -30,3 +30,6 @@ sabrine-env/
 # Divers
 .DS_Store
 *.log
+tokenizer/sabrina_tokenizer_thought.json
+data/cache*/
+model/checkpoints/
