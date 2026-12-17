@@ -27,6 +27,7 @@ Usage :
 
 import os
 import csv
+import json
 import signal
 import argparse
 import contextlib
@@ -220,7 +221,7 @@ def evaluate_code(code: str, problem: dict, timeout: int = 2) -> tuple[bool, str
                         result = func(*args)
                     except Exception as e:
                         return False, f"exception à l'exécution: {e!r}"
-                    if result != expected:
+                    if result != expected or type(result) is not type(expected):
                         return False, f"{problem['func']}{args} -> {result!r} (attendu {expected!r})"
 
                 return True, "OK"
@@ -244,7 +245,38 @@ def _classify(ok: bool, detail: str) -> str:
 
 
 def _prompt_text(problem: dict, thought_format: bool) -> str:
-    return problem["prompt"].rstrip(" ") if thought_format else problem["prompt"]
+    prompt = problem["prompt"]
+    if thought_format:
+        return prompt.rstrip(" ")
+    return prompt if prompt.endswith(" ") else prompt + "    "
+
+
+def load_bench(path: str) -> list:
+    """Charge un benchmark JSONL (produit par data_factory/synth_functions.py)."""
+    problems = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            d["tests"] = [(tuple(args), expected) for args, expected in d["tests"]]
+            problems.append(d)
+    if not problems:
+        raise SystemExit(f"[Bench] Aucun problème dans {path}")
+    return problems
+
+
+def _tier_summary(label: str, items: list) -> None:
+    """items : liste de (tier, réussi:bool). Affiche un score par tier s'il y en a."""
+    tiers = sorted({t for t, _ in items if t})
+    if not tiers:
+        return
+    parts = []
+    for t in tiers:
+        sel = [ok for tt, ok in items if tt == t]
+        parts.append(f"{t} {sum(sel)}/{len(sel)}")
+    print(f"[Bench] {label} par tier : " + " | ".join(parts))
 
 
 def run_problem(model, tokenizer, problem: dict, device: str, max_tokens: int,
@@ -348,17 +380,30 @@ def mean_body_logprob(model, tokenizer, problem, body, thought_format, thought_t
     return token_logp.mean().item()
 
 
-def run_likelihood(model, tokenizer, thought_format, thought_text, device, verbose=False) -> int:
+def _likelihood_bodies(problem: dict):
+    if "correct_body" in problem:
+        return problem["correct_body"], problem.get("wrong_bodies", [])
+    return LIKELIHOOD_SETS[problem["name"]]
+
+
+def run_likelihood(model, tokenizer, problems, thought_format, thought_text, device, verbose=False):
+    """Retourne (victoires, évalués, liste de (tier, victoire)). Ignore les problèmes à moins de 2 faux corps."""
     wins = 0
-    for problem in PROBLEMS:
-        correct, wrongs = LIKELIHOOD_SETS[problem["name"]]
+    evaluated = 0
+    per_item = []
+    for problem in problems:
+        correct, wrongs = _likelihood_bodies(problem)
+        if len(wrongs) < 2:
+            continue
+        evaluated += 1
         s_ok = mean_body_logprob(model, tokenizer, problem, correct, thought_format, thought_text, device)
         s_bad = [mean_body_logprob(model, tokenizer, problem, w, thought_format, thought_text, device) for w in wrongs]
         win = s_ok > max(s_bad)
         wins += int(win)
+        per_item.append((problem.get("tier"), win))
         if verbose:
             print(f"  {problem['name']:<18} {'OK ' if win else 'non'} correct={s_ok:.3f} meilleur_faux={max(s_bad):.3f}")
-    return wins
+    return wins, evaluated, per_item
 
 
 def validate_likelihood_sets() -> list:
@@ -395,9 +440,11 @@ def main():
     parser.add_argument("--likelihood", action="store_true", help="Test de vraisemblance bon corps / faux corps")
     parser.add_argument("--thought_text", type=str, default="", help="Contenu du <thought> pour --likelihood (vide = thought vide)")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--bench_file", type=str, default=None, help="Benchmark JSONL (ex: eval/bench_synth.jsonl) au lieu des 15 problèmes intégrés")
     parser.add_argument("--device", type=str, default=None, help="cpu ou cuda (défaut : cuda si disponible)")
     args = parser.parse_args()
 
+    problems = load_bench(args.bench_file) if args.bench_file else PROBLEMS
     issues = validate_likelihood_sets()
     if issues:
         raise SystemExit("Jeu de vraisemblance invalide :\n  " + "\n  ".join(issues))
@@ -419,7 +466,9 @@ def main():
 
     mode_label = "hybride (--reasoning)" if args.reasoning else "brut"
     print(f"[Bench] Checkpoint : {args.checkpoint} (itération {ckpt_iter})")
-    print(f"[Bench] Mode : {mode_label} | {len(PROBLEMS)} problèmes | device={device} | max_tokens={args.max_tokens}")
+    print(f"[Bench] Mode : {mode_label} | {len(problems)} problèmes | device={device} | max_tokens={args.max_tokens}")
+    if args.bench_file:
+        print(f"[Bench] Benchmark : {args.bench_file}")
     print(f"[Bench] repetition_penalty={args.rep_penalty}")
     if eos_token_id is None:
         print("[Bench] ATTENTION : <|endofcode|> n'est pas un token unique du tokenizer -> pas d'arrêt automatique, "
@@ -442,7 +491,8 @@ def main():
         )
 
     results = []
-    for problem in PROBLEMS:
+    tier_items = []
+    for problem in problems:
         if controller is not None:
             status, detail = run_problem_reasoning(controller, problem, args.verbose, args.thought_format)
         else:
@@ -452,14 +502,16 @@ def main():
             )
             status = "PASS" if passed else "FAIL"
         results.append((problem["name"], status, detail))
+        tier_items.append((problem.get("tier"), status == "PASS"))
         print(f"  {problem['name']:<18} {status:<8} {'' if status == 'PASS' and not args.reasoning else detail}")
 
     n_passed = sum(1 for _, status, _ in results if status == "PASS")
     n_abstained = sum(1 for _, status, _ in results if status == "ABSTAIN")
     if args.reasoning:
-        print(f"\n[Bench] Score : {n_passed}/{len(PROBLEMS)} (abstentions : {n_abstained})")
+        print(f"\n[Bench] Score : {n_passed}/{len(problems)} (abstentions : {n_abstained})")
     else:
-        print(f"\n[Bench] Score : {n_passed}/{len(PROBLEMS)}")
+        print(f"\n[Bench] Score : {n_passed}/{len(problems)}")
+    _tier_summary("Greedy", tier_items)
 
     # --- Métriques supplémentaires (mode brut uniquement) ---
     passk = None
@@ -470,21 +522,26 @@ def main():
         if args.samples > 0:
             passk = 0
             total: Counter = Counter()
+            tier_passk = []
             print(f"\n[Bench] pass@{args.samples} (température={args.temperature}, top_k={args.top_k}) :")
-            for problem in PROBLEMS:
+            for problem in problems:
                 out = run_samples(model, tokenizer, problem, device, args.max_tokens, eos_token_id,
                                   args.samples, args.temperature, args.top_k, args.rep_penalty, args.thought_format)
                 total.update(out)
                 passk += int(out["pass"] > 0)
+                tier_passk.append((problem.get("tier"), out["pass"] > 0))
                 print(f"  {problem['name']:<18} {out['pass']}/{args.samples} pass | {dict(out)}")
-            n_total = args.samples * len(PROBLEMS)
-            print(f"[Bench] pass@{args.samples} : {passk}/{len(PROBLEMS)} problèmes "
+            n_total = args.samples * len(problems)
+            print(f"[Bench] pass@{args.samples} : {passk}/{len(problems)} problèmes "
                   f"| syntaxe valide : {100 * (1 - total['syntax'] / n_total):.0f}% "
                   f"| PASS par tirage : {100 * total['pass'] / n_total:.1f}%")
+            _tier_summary(f"pass@{args.samples}", tier_passk)
         if args.likelihood:
-            lik = run_likelihood(model, tokenizer, args.thought_format, args.thought_text, device, args.verbose)
-            print(f"[Bench] Vraisemblance : bon corps préféré dans {lik}/{len(PROBLEMS)} problèmes "
-                  f"(hasard ≈ {len(PROBLEMS) / 4:.1f})")
+            lik, lik_n, lik_items = run_likelihood(model, tokenizer, problems, args.thought_format,
+                                                   args.thought_text, device, args.verbose)
+            print(f"[Bench] Vraisemblance : bon corps préféré dans {lik}/{lik_n} problèmes "
+                  f"(hasard ≈ {lik_n / 4:.1f} avec 3 faux corps)")
+            _tier_summary("Vraisemblance", lik_items)
 
     os.makedirs(os.path.dirname(args.log), exist_ok=True)
     write_header = not os.path.exists(args.log)
@@ -493,8 +550,9 @@ def main():
         if write_header:
             writer.writerow(["timestamp", "checkpoint", "iter", "score", "total"])
         writer.writerow([
-            datetime.now(timezone.utc).isoformat(), args.checkpoint, ckpt_iter,
-            n_passed, len(PROBLEMS),
+            datetime.now(timezone.utc).isoformat(),
+            args.checkpoint + (f" [{os.path.basename(args.bench_file)}]" if args.bench_file else ""), ckpt_iter,
+            n_passed, len(problems),
         ])
     print(f"[Bench] Résultat loggé dans {args.log}")
 
@@ -507,7 +565,7 @@ def main():
                 writer.writerow(["timestamp", "checkpoint", "iter", "greedy_pass", "samples", "pass_at_k", "likelihood_wins", "total"])
             writer.writerow([
                 datetime.now(timezone.utc).isoformat(), args.checkpoint, ckpt_iter, n_passed,
-                args.samples, "" if passk is None else passk, "" if lik is None else lik, len(PROBLEMS),
+                args.samples, "" if passk is None else passk, "" if lik is None else lik, len(problems),
             ])
         print(f"[Bench] Métriques supplémentaires loggées dans {extra_log}")
 
