@@ -26,6 +26,7 @@ Usage :
 """
 
 import os
+import re
 import csv
 import json
 import signal
@@ -267,6 +268,30 @@ def load_bench(path: str) -> list:
     return problems
 
 
+def apply_prompt_variant(problem: dict, variant: str) -> dict:
+    """Ablation du prompt (benchmarks synthétiques uniquement) :
+      full      : signature typée + docstring (comme à l'entraînement)
+      no_doc    : signature seule, sans la ligne d'intention -> le modèle ne peut s'appuyer que sur le nom
+      anon_name : fonction renommée 'solve', docstring conservée -> le modèle ne peut s'appuyer que sur l'intention
+    """
+    if variant == "full" or '"""' not in problem["prompt"]:
+        return problem
+    q = dict(problem)
+    if variant == "no_doc":
+        q["prompt"] = problem["prompt"].split("\n")[0] + "\n"
+    elif variant == "anon_name":
+        old = problem["func"]
+        pat = re.compile(rf"\b{re.escape(old)}\b")
+        q["prompt"] = pat.sub("solve", problem["prompt"])
+        q["func"] = "solve"
+        if "correct_body" in problem:
+            q["correct_body"] = pat.sub("solve", problem["correct_body"])
+            q["wrong_bodies"] = [pat.sub("solve", w) for w in problem.get("wrong_bodies", [])]
+    else:
+        raise ValueError(variant)
+    return q
+
+
 def _tier_summary(label: str, items: list) -> None:
     """items : liste de (tier, réussi:bool). Affiche un score par tier s'il y en a."""
     tiers = sorted({t for t, _ in items if t})
@@ -440,11 +465,14 @@ def main():
     parser.add_argument("--likelihood", action="store_true", help="Test de vraisemblance bon corps / faux corps")
     parser.add_argument("--thought_text", type=str, default="", help="Contenu du <thought> pour --likelihood (vide = thought vide)")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--prompt_variant", choices=["full", "no_doc", "anon_name"], default="full",
+                        help="Ablation du prompt du benchmark synthétique : full (défaut), no_doc (nom seul), anon_name (intention seule)")
     parser.add_argument("--bench_file", type=str, default=None, help="Benchmark JSONL (ex: eval/bench_synth.jsonl) au lieu des 15 problèmes intégrés")
     parser.add_argument("--device", type=str, default=None, help="cpu ou cuda (défaut : cuda si disponible)")
     args = parser.parse_args()
 
     problems = load_bench(args.bench_file) if args.bench_file else PROBLEMS
+    problems = [apply_prompt_variant(p, args.prompt_variant) for p in problems]
     issues = validate_likelihood_sets()
     if issues:
         raise SystemExit("Jeu de vraisemblance invalide :\n  " + "\n  ".join(issues))
@@ -468,7 +496,7 @@ def main():
     print(f"[Bench] Checkpoint : {args.checkpoint} (itération {ckpt_iter})")
     print(f"[Bench] Mode : {mode_label} | {len(problems)} problèmes | device={device} | max_tokens={args.max_tokens}")
     if args.bench_file:
-        print(f"[Bench] Benchmark : {args.bench_file}")
+        print(f"[Bench] Benchmark : {args.bench_file} | variante du prompt : {args.prompt_variant}")
     print(f"[Bench] repetition_penalty={args.rep_penalty}")
     if eos_token_id is None:
         print("[Bench] ATTENTION : <|endofcode|> n'est pas un token unique du tokenizer -> pas d'arrêt automatique, "
@@ -551,7 +579,7 @@ def main():
             writer.writerow(["timestamp", "checkpoint", "iter", "score", "total"])
         writer.writerow([
             datetime.now(timezone.utc).isoformat(),
-            args.checkpoint + (f" [{os.path.basename(args.bench_file)}]" if args.bench_file else ""), ckpt_iter,
+            args.checkpoint + (f" [{os.path.basename(args.bench_file)}]" if args.bench_file else "") + (f" {args.prompt_variant}" if args.prompt_variant != "full" else ""), ckpt_iter,
             n_passed, len(problems),
         ])
     print(f"[Bench] Résultat loggé dans {args.log}")
