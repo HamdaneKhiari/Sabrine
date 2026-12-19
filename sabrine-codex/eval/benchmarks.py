@@ -416,6 +416,7 @@ def run_likelihood(model, tokenizer, problems, thought_format, thought_text, dev
     wins = 0
     evaluated = 0
     per_item = []
+    by_name = {}
     for problem in problems:
         correct, wrongs = _likelihood_bodies(problem)
         if len(wrongs) < 2:
@@ -426,9 +427,10 @@ def run_likelihood(model, tokenizer, problems, thought_format, thought_text, dev
         win = s_ok > max(s_bad)
         wins += int(win)
         per_item.append((problem.get("tier"), win))
+        by_name[problem["name"]] = bool(win)
         if verbose:
             print(f"  {problem['name']:<18} {'OK ' if win else 'non'} correct={s_ok:.3f} meilleur_faux={max(s_bad):.3f}")
-    return wins, evaluated, per_item
+    return wins, evaluated, per_item, by_name
 
 
 def validate_likelihood_sets() -> list:
@@ -467,6 +469,8 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--prompt_variant", choices=["full", "no_doc", "anon_name"], default="full",
                         help="Ablation du prompt du benchmark synthétique : full (défaut), no_doc (nom seul), anon_name (intention seule)")
+    parser.add_argument("--save_results", type=str, default=None,
+                        help="Écrit les résultats par problème (greedy, pass@k, vraisemblance) dans ce fichier JSON, pour eval/compare_runs.py")
     parser.add_argument("--bench_file", type=str, default=None, help="Benchmark JSONL (ex: eval/bench_synth.jsonl) au lieu des 15 problèmes intégrés")
     parser.add_argument("--device", type=str, default=None, help="cpu ou cuda (défaut : cuda si disponible)")
     args = parser.parse_args()
@@ -518,6 +522,7 @@ def main():
             extract_fn=extract_function_body,
         )
 
+    saved = {"greedy": {}, "passk": {}, "likelihood": {}}
     results = []
     tier_items = []
     for problem in problems:
@@ -531,6 +536,7 @@ def main():
             status = "PASS" if passed else "FAIL"
         results.append((problem["name"], status, detail))
         tier_items.append((problem.get("tier"), status == "PASS"))
+        saved["greedy"][problem["name"]] = status
         print(f"  {problem['name']:<18} {status:<8} {'' if status == 'PASS' and not args.reasoning else detail}")
 
     n_passed = sum(1 for _, status, _ in results if status == "PASS")
@@ -558,6 +564,7 @@ def main():
                 total.update(out)
                 passk += int(out["pass"] > 0)
                 tier_passk.append((problem.get("tier"), out["pass"] > 0))
+                saved["passk"][problem["name"]] = out["pass"]
                 print(f"  {problem['name']:<18} {out['pass']}/{args.samples} pass | {dict(out)}")
             n_total = args.samples * len(problems)
             print(f"[Bench] pass@{args.samples} : {passk}/{len(problems)} problèmes "
@@ -565,11 +572,20 @@ def main():
                   f"| PASS par tirage : {100 * total['pass'] / n_total:.1f}%")
             _tier_summary(f"pass@{args.samples}", tier_passk)
         if args.likelihood:
-            lik, lik_n, lik_items = run_likelihood(model, tokenizer, problems, args.thought_format,
+            lik, lik_n, lik_items, lik_by_name = run_likelihood(model, tokenizer, problems, args.thought_format,
                                                    args.thought_text, device, args.verbose)
             print(f"[Bench] Vraisemblance : bon corps préféré dans {lik}/{lik_n} problèmes "
                   f"(hasard ≈ {lik_n / 4:.1f} avec 3 faux corps)")
             _tier_summary("Vraisemblance", lik_items)
+            saved["likelihood"] = lik_by_name
+
+    if args.save_results:
+        os.makedirs(os.path.dirname(args.save_results) or ".", exist_ok=True)
+        meta = {"checkpoint": args.checkpoint, "bench_file": args.bench_file, "prompt_variant": args.prompt_variant,
+                "samples": args.samples, "thought_format": args.thought_format}
+        with open(args.save_results, "w", encoding="utf-8") as fh:
+            json.dump({"meta": meta, **saved}, fh, ensure_ascii=False, indent=1)
+        print(f"[Bench] Résultats par problème écrits dans {args.save_results}")
 
     os.makedirs(os.path.dirname(args.log), exist_ok=True)
     write_header = not os.path.exists(args.log)
